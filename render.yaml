@@ -1,0 +1,19 @@
+# نشر سيرفر إشارات «لقاء» على Render (https://render.com)
+# الطريقة: ارفع مجلد server/ إلى مستودع GitHub، ثم في Render اختر
+# New + -> Web Service -> اربط المستودع، وستقرأ Render هذا الملف تلقائياً.
+# Render تمرّر المنفذ في متغير PORT، والسيرفر يقرأه تلقائياً.
+# ملاحظة: الخطة المجانية في Render توقف الخدمة بعد 15 دقيقة بلا نشاط،
+# فأول اتصال بعد التوقف قد يتأخر ~30-60 ثانية حتى تستيقظ الخدمة.
+# كما أن خطة Render المجانية لا تضمن بقاء الخدمة للأبد.
+services:
+  - type: web
+    name: liqa-signaling
+    env: python
+    region: frankfurt
+    plan: free
+    buildCommand: echo "no build needed - stdlib only"
+    startCommand: python3 server.py
+    healthCheckPath: /
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
