@@ -81,9 +81,75 @@ import socket
 import struct
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+# ---------------------------------------------------------------------------
+# Appwrite Push — v3.4: إشعارات المكالمات الواردة والرسائل المباشرة فقط
+# (رسائل Appwrite المجانية محدودة بـ 1,000 رسالة/شهر — وليس لكل حدث).
+# يُرسل السيرفر نفسه Push لمستخدم غير متصل حالياً عبر Appwrite Messaging
+# API إلى مستخدمه (users:[appwrite_id])، فيصله الإشعار حتى والتطبيق
+# مقفول تماماً. معرّف Appwrite المجهول لكل جهاز يصل في hello ويُحفظ في
+# الدليل (liqa_id -> appwrite_id) فيبقى معروفاً حتى بعد انقطاع المستخدم.
+# في APK أبداً. بلا بيانات (متغيرات بيئة فارغة) لا يُرسل شيء ولا يتعطل
+# السيرفر. مكتبة قياسية فقط (urllib).
+# ---------------------------------------------------------------------------
+
+def _appwrite_configured():
+    return bool(
+        os.environ.get("APPWRITE_ENDPOINT", "").strip()
+        and os.environ.get("APPWRITE_PROJECT_ID", "").strip()
+        and os.environ.get("APPWRITE_API_KEY", "").strip()
+    )
+
+
+def send_appwrite_push(user_id, title, body, data):
+    """إرسال Push واحد لمستخدم Appwrite (users:[userId]).
+    title/body في المستوى الأعلى كما يتوقع createPush، وdata للحقول
+    المخصصة (type / from_name / room / text ...) التي يستقبلها التطبيق
+    داخل data المتداخلة. يعيد True إن قُبل الطلب."""
+    endpoint = os.environ.get("APPWRITE_ENDPOINT", "").strip().rstrip("/")
+    project = os.environ.get("APPWRITE_PROJECT_ID", "").strip()
+    api_key = os.environ.get("APPWRITE_API_KEY", "").strip()
+    if not endpoint or not project or not api_key or not user_id:
+        return False
+    try:
+        req = urllib.request.Request(
+            endpoint + "/messaging/messages/push",
+            data=json.dumps(
+                {
+                    "messageId": "unique()",
+                    "title": title,
+                    "body": body,
+                    "users": [user_id],
+                    "data": data,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "X-Appwrite-Project": project,
+                "X-Appwrite-Key": api_key,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def send_appwrite_push_async(user_id, title, body, data):
+    """يبدأ إرسال Push في خيط خلفي (بلا حجب خيط العميل).
+    يعيد True إن بدأ الإرسال فعلاً (بيانات Appwrite موجودة)."""
+    if not _appwrite_configured():
+        return False
+    threading.Thread(target=send_appwrite_push, args=(user_id, title, body, data), daemon=True).start()
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +211,70 @@ def ws_recv_message(conn):
     return (opcode, payload)
 
 
+def _http_response(conn, status, content_type, body_bytes):
+    resp = (
+        ("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (status, content_type, len(body_bytes))).encode()
+        + body_bytes
+    )
+    conn.sendall(resp)
+
+
+# ---------------------------------------------------------------------------
+# تقارير الأعطال — v3.4.5: التطبيق يرسل تقرير التعطل تلقائياً إلى السيرفر
+# (POST /crash-report) فيصل الخطأ الدقيق بدون أن يرسله المستخدم بنفسه،
+# وأقرأها من (GET /crash-reports). التقرير فيه نص الخطأ وطراز الجهاز فقط،
+# بلا أي بيانات شخصية. يُحفظ في ملف crash-reports.jsonl بجانب server.py.
+# ---------------------------------------------------------------------------
+_CRASH_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "crash-reports.jsonl")
+_CRASH_LOCK = threading.Lock()
+
+
+def _store_crash_report(report):
+    """إضافة تقرير لقائمة التقارير (آخر 50 فقط)."""
+    if isinstance(report, dict):
+        for key in ("trace", "error", "stack"):
+            if isinstance(report.get(key), str) and len(report[key]) > 30000:
+                report[key] = report[key][:30000]
+    try:
+        with _CRASH_LOCK:
+            reports = []
+            if os.path.exists(_CRASH_FILE):
+                with open(_CRASH_FILE, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if line:
+                            try:
+                                reports.append(json.loads(line))
+                            except ValueError:
+                                pass
+            reports.append(report)
+            reports = reports[-50:]
+            with open(_CRASH_FILE, "w", encoding="utf-8") as f:
+                for r in reports:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _read_crash_reports():
+    try:
+        with _CRASH_LOCK:
+            if not os.path.exists(_CRASH_FILE):
+                return []
+            with open(_CRASH_FILE, "r", encoding="utf-8") as f:
+                reports = []
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        try:
+                            reports.append(json.loads(line))
+                        except ValueError:
+                            pass
+                return reports[-50:]
+    except OSError:
+        return []
+
+
 def ws_handshake(conn):
     """قراءة طلب HTTP وإتمام مصافحة WebSocket. تعيد True عند النجاح."""
     request = b""
@@ -162,8 +292,42 @@ def ws_handshake(conn):
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
-    # فحص صحي عادي عبر HTTP (GET / بدون Upgrade)
+    # فحص صحي عادي عبر HTTP (GET / بدون Upgrade) + نقاط تقارير الأعطال
     if "upgrade" not in headers.get("connection", "").lower():
+        method = ""
+        path = "/"
+        if lines and lines[0]:
+            parts = lines[0].split(" ")
+            if len(parts) >= 2:
+                method = parts[0].upper()
+                path = parts[1].split("?")[0]
+        if method == "POST" and path == "/crash-report":
+            try:
+                total = int(headers.get("content-length", "0") or 0)
+            except ValueError:
+                total = 0
+            total = max(0, min(total, 200000))
+            _, _, rest = request.partition(b"\r\n\r\n")
+            body = rest
+            while len(body) < total:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            try:
+                report = json.loads(body[:total].decode("utf-8", "replace"))
+                if not isinstance(report, dict):
+                    report = {"raw": str(report)[:20000]}
+            except ValueError:
+                report = {"raw": body[:total].decode("utf-8", "replace")[:20000]}
+            report["received_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            _store_crash_report(report)
+            _http_response(conn, "200 OK", "application/json; charset=utf-8", b'{"status":"ok"}')
+            return False
+        if method == "GET" and path == "/crash-reports":
+            data = json.dumps(_read_crash_reports(), ensure_ascii=False).encode("utf-8")
+            _http_response(conn, "200 OK", "application/json; charset=utf-8", data)
+            return False
         body = b"Liqa signaling server running. Connect with a WebSocket client on /ws\n"
         resp = (
             b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
@@ -226,6 +390,9 @@ class SignalingServer:
         self.port = port
         self.rooms = {}  # code -> Room
         self.clients = {}  # client_id -> {"name": str, "room": str, "conn": socket, "send_lock": Lock, "liqa_id": str}
+        # v3.4: دليل Push الدائم — liqa_id -> {"appwrite_id": str, "name": str}؛
+        # يُحدَّث في كل hello فيبقى معروفاً حتى بعد انقطاع المستخدم.
+        self.directory = {}
         self.lock = threading.Lock()
 
     def send(self, conn, lock, msg):
@@ -244,6 +411,16 @@ class SignalingServer:
             return True
         except (OSError, ConnectionError):
             return False
+
+    def push_for_liqa(self, target_liqa, title, body, data):
+        """Push لمستخدم غير متصل عبر معرّف لقاء — يبحث في الدليل عن معرّف
+        Appwrite المجهول لذلك المستخدم. يعيد True إن بدأ الإرسال."""
+        with self.lock:
+            entry = self.directory.get(target_liqa, {})
+        appwrite_id = entry.get("appwrite_id", "")
+        if not appwrite_id:
+            return False
+        return send_appwrite_push_async(appwrite_id, title, body, data)
 
     def handle_client(self, conn, addr):
         client_id = uuid.uuid4().hex[:8]
@@ -276,9 +453,14 @@ class SignalingServer:
                     liqa_id = str(msg.get("liqa_id", "")).strip()[:8]
                     if liqa_id:
                         name = str(msg.get("name", "ضيف"))[:40] or "ضيف"
+                        appwrite_id = str(msg.get("appwrite_id", "")).strip()[:64]
                         with self.lock:
                             self.clients[client_id]["liqa_id"] = liqa_id
                             self.clients[client_id]["name"] = name
+                            self.clients[client_id]["appwrite_id"] = appwrite_id
+                            # v3.4: الدليل الدائم لـ Push (يبقى بعد الانقطاع).
+                            if appwrite_id:
+                                self.directory[liqa_id] = {"appwrite_id": appwrite_id, "name": name}
                         self.send(conn, send_lock, {"type": "hello_ok", "liqa_id": liqa_id})
                         print(f"[hello] {name} سجّل معرّف لقاء {liqa_id}", flush=True)
                     else:
@@ -405,14 +587,36 @@ class SignalingServer:
                     elif target:
                         target_id = target
                     if target_id is None:
-                        self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن أو معرّفه غير صحيح", "code": "peer_offline"})
+                        # v3.4: غير متصل عبر المقبس — أرسل له Push (إن وُجد معرّف لقاء
+                        # وبيانات Appwrite) فيصله الإشعار حتى والتطبيق مقفول.
+                        pushed = False
+                        if target_liqa:
+                            pushed = self.push_for_liqa(target_liqa, f"مكالمة واردة من {name}",
+                                "اضغط للرد على المكالمة", {
+                                "type": "incoming_call",
+                                "from_name": name, "from_id": client_id, "room": code,
+                            })
+                        if pushed:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن — أُرسل له إشعار بالمكالمة.", "code": "peer_offline_push"})
+                        else:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن أو معرّفه غير صحيح", "code": "peer_offline"})
                         continue
                     ok = self.send_to(target_id, {
                         "type": "incoming_call", "from": client_id, "name": name, "room": code,
                         "from_liqa": self.clients.get(client_id, {}).get("liqa_id", ""),
                     })
                     if not ok:
-                        self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن", "code": "peer_offline"})
+                        pushed = False
+                        if target_liqa:
+                            pushed = self.push_for_liqa(target_liqa, f"مكالمة واردة من {name}",
+                                "اضغط للرد على المكالمة", {
+                                "type": "incoming_call",
+                                "from_name": name, "from_id": client_id, "room": code,
+                            })
+                        if pushed:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن — أُرسل له إشعار بالمكالمة.", "code": "peer_offline_push"})
+                        else:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن", "code": "peer_offline"})
                 elif mtype == "mute":
                     target = str(msg.get("to", ""))
                     if not target:
@@ -435,7 +639,21 @@ class SignalingServer:
                     elif target:
                         target_id = target
                     if target_id is None:
-                        self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن أو معرّفه غير صحيح", "code": "peer_offline"})
+                        # v3.4: غير متصل عبر المقبس — أرسل له Push برسالة (إن وُجد
+                        # معرّف لقاء وبيانات Appwrite) فيصله الإشعار حتى والتطبيق مقفول.
+                        pushed = False
+                        if target_liqa:
+                            pushed = self.push_for_liqa(target_liqa, f"رسالة جديدة من {name}",
+                                text, {
+                                "type": "direct_chat",
+                                "from_name": name, "from_id": client_id,
+                                "from_liqa": self.clients.get(client_id, {}).get("liqa_id", ""),
+                                "text": text, "ts": int(time.time()),
+                            })
+                        if pushed:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن — أُرسل له إشعار بالرسالة.", "code": "peer_offline_push"})
+                        else:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن أو معرّفه غير صحيح", "code": "peer_offline"})
                         continue
                     ok = self.send_to(target_id, {
                         "type": "direct_chat", "from": client_id, "name": name,
@@ -445,7 +663,19 @@ class SignalingServer:
                     if ok:
                         self.send(conn, send_lock, {"type": "direct_chat_sent", "to_liqa": target_liqa})
                     else:
-                        self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن", "code": "peer_offline"})
+                        pushed = False
+                        if target_liqa:
+                            pushed = self.push_for_liqa(target_liqa, f"رسالة جديدة من {name}",
+                                text, {
+                                "type": "direct_chat",
+                                "from_name": name, "from_id": client_id,
+                                "from_liqa": self.clients.get(client_id, {}).get("liqa_id", ""),
+                                "text": text, "ts": int(time.time()),
+                            })
+                        if pushed:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن — أُرسل له إشعار بالرسالة.", "code": "peer_offline_push"})
+                        else:
+                            self.send(conn, send_lock, {"type": "error", "message": "الشخص غير متصل الآن", "code": "peer_offline"})
                 elif mtype == "leave":
                     self._leave_room(room, client_id, name)
                     room = None
