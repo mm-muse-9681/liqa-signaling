@@ -251,6 +251,46 @@ def _http_response(conn, status, content_type, body_bytes):
 
 
 # ---------------------------------------------------------------------------
+# التخزين الدائم — v3.6.1: ملفا crash-reports.jsonl و groups.json على قرص
+# Railway مؤقتان ويُمسحان مع كل إعادة نشر (وهذا سبب اختفاء تقارير الأعطال
+# الستة القديمة). لذلك تُحفظ نسخة دائمة في Firebase Realtime Database
+# (المشروع liqa-signaling، وضع الاختبار حتى 2027-01-02) تحت /liqa/،
+# والملف المحلي يبقى احتياطياً إن تعذّر الوصول إلى Firebase. بعد انتهاء
+# وضع الاختبار تفشل قراءة/كتابة Firebase بهدوء ويعود كل شيء للملف المحلي.
+# مكتبة قياسية فقط (urllib).
+# ---------------------------------------------------------------------------
+_RTDB_BASE = os.environ.get(
+    "FIREBASE_RTDB_URL", "https://liqa-signaling-default-rtdb.firebaseio.com"
+).strip().rstrip("/")
+
+
+def _rtdb_get(path):
+    """قراءة قيمة JSON من Firebase RTDB؛ تعيد None عند أي فشل."""
+    try:
+        with urllib.request.urlopen(_RTDB_BASE + "/liqa/" + path + ".json", timeout=5) as resp:
+            if 200 <= resp.status < 300:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return None
+
+
+def _rtdb_put(path, value):
+    """كتابة قيمة JSON إلى Firebase RTDB؛ تعيد True عند النجاح."""
+    try:
+        req = urllib.request.Request(
+            _RTDB_BASE + "/liqa/" + path + ".json",
+            data=json.dumps(value, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------------------
 # تقارير الأعطال — v3.4.5: التطبيق يرسل تقرير التعطل تلقائياً إلى السيرفر
 # (POST /crash-report) فيصل الخطأ الدقيق بدون أن يرسله المستخدم بنفسه،
 # وأقرأها من (GET /crash-reports). التقرير فيه نص الخطأ وطراز الجهاز فقط،
@@ -261,11 +301,14 @@ _CRASH_LOCK = threading.Lock()
 
 
 def _store_crash_report(report):
-    """إضافة تقرير لقائمة التقارير (آخر 50 فقط)."""
+    """إضافة تقرير لقائمة التقارير (آخر 50 فقط)، في الملف المحلي
+    وفي Firebase (دائم). تُدمج القائمتان حتى لا يمحو تقرير بعد إعادة
+    تشغيل السيرفر ما سبقه من تقارير."""
     if isinstance(report, dict):
         for key in ("trace", "error", "stack"):
             if isinstance(report.get(key), str) and len(report[key]) > 30000:
                 report[key] = report[key][:30000]
+    reports = None
     try:
         with _CRASH_LOCK:
             reports = []
@@ -278,6 +321,15 @@ def _store_crash_report(report):
                                 reports.append(json.loads(line))
                             except ValueError:
                                 pass
+            remote = _rtdb_get("crash_reports")
+            if isinstance(remote, list):
+                seen = {json.dumps(r, ensure_ascii=False, sort_keys=True) for r in reports}
+                for r in remote:
+                    if isinstance(r, dict):
+                        key = json.dumps(r, ensure_ascii=False, sort_keys=True)
+                        if key not in seen:
+                            reports.append(r)
+                            seen.add(key)
             reports.append(report)
             reports = reports[-50:]
             with open(_CRASH_FILE, "w", encoding="utf-8") as f:
@@ -285,9 +337,22 @@ def _store_crash_report(report):
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
     except OSError:
         pass
+    if reports is not None:
+        _rtdb_put("crash_reports", reports)
 
 
 def _read_crash_reports():
+    data = _rtdb_get("crash_reports")
+    if isinstance(data, list):
+        reports = [r for r in data if isinstance(r, dict)][-50:]
+        try:
+            with _CRASH_LOCK:
+                with open(_CRASH_FILE, "w", encoding="utf-8") as f:
+                    for r in reports:
+                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        return reports
     try:
         with _CRASH_LOCK:
             if not os.path.exists(_CRASH_FILE):
@@ -309,31 +374,44 @@ def _read_crash_reports():
 # ---------------------------------------------------------------------------
 # دليل المجموعات العامة — v3.6.0: التطبيق يسجّل المجموعة العامة عند إنشائها
 # (POST /groups) ويجلب قائمة المجموعات العامة من (GET /groups) لزر
-# «استكشاف المجموعات العامة» في تبويب المجموعات. يُحفظ في groups.json
-# بجانب server.py؛ تُحذف المجموعات الأقدم من 7 أيام، وبحد أقصى 100 مجموعة.
+# «استكشاف المجموعات العامة» في تبويب المجموعات. تُحفظ في Firebase
+# (دائم، v3.6.1) وفي groups.json بجانب server.py (احتياطي)؛ تُحذف
+# المجموعات الأقدم من 7 أيام، وبحد أقصى 100 مجموعة.
 # ---------------------------------------------------------------------------
 _GROUPS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "groups.json")
 _GROUPS_LOCK = threading.Lock()
 _GROUPS_TTL = 7 * 24 * 3600
 
 
+def _save_groups(groups):
+    """حفظ القائمة في Firebase (دائم) وفي الملف المحلي (احتياطي).
+    يفترض أن القفل _GROUPS_LOCK ممسوك من المتصل."""
+    _rtdb_put("public_groups", groups)
+    try:
+        with open(_GROUPS_FILE, "w", encoding="utf-8") as f:
+            json.dump(groups, f, ensure_ascii=False)
+    except OSError:
+        pass
+
+
 def _read_groups():
     """قائمة المجموعات العامة بعد حذف المنتهية (أقدم من 7 أيام)."""
     try:
         with _GROUPS_LOCK:
-            if not os.path.exists(_GROUPS_FILE):
-                return []
-            with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
-                groups = json.load(f)
+            groups = _rtdb_get("public_groups")
             if not isinstance(groups, list):
-                return []
+                groups = []
+                if os.path.exists(_GROUPS_FILE):
+                    with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
+                        groups = json.load(f)
+                if not isinstance(groups, list):
+                    return []
             now = time.time()
             fresh = [g for g in groups
                      if isinstance(g, dict) and g.get("code") and g.get("name")
                      and now - float(g.get("ts", 0)) < _GROUPS_TTL]
             fresh = fresh[-100:]
-            with open(_GROUPS_FILE, "w", encoding="utf-8") as f:
-                json.dump(fresh, f, ensure_ascii=False)
+            _save_groups(fresh)
             return fresh
     except (OSError, ValueError, TypeError):
         return []
@@ -343,13 +421,15 @@ def _register_group(entry):
     """تسجيل/تحديث مجموعة عامة بالكود (إدخال واحد لكل كود)."""
     try:
         with _GROUPS_LOCK:
-            groups = []
-            if os.path.exists(_GROUPS_FILE):
-                try:
-                    with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
-                        groups = json.load(f)
-                except ValueError:
-                    groups = []
+            groups = _rtdb_get("public_groups")
+            if not isinstance(groups, list):
+                groups = []
+                if os.path.exists(_GROUPS_FILE):
+                    try:
+                        with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
+                            groups = json.load(f)
+                    except ValueError:
+                        groups = []
             if not isinstance(groups, list):
                 groups = []
             now = time.time()
@@ -358,8 +438,7 @@ def _register_group(entry):
                       and now - float(g.get("ts", 0)) < _GROUPS_TTL]
             groups.append(entry)
             groups = groups[-100:]
-            with open(_GROUPS_FILE, "w", encoding="utf-8") as f:
-                json.dump(groups, f, ensure_ascii=False)
+            _save_groups(groups)
             return True
     except OSError:
         return False
