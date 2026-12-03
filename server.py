@@ -75,6 +75,7 @@ wss://liqa-xxxx.onrender.com أو liqa.example.com:8765، واضغط
 import argparse
 import base64
 import hashlib
+import secrets
 import json
 import os
 import socket
@@ -444,6 +445,59 @@ def _register_group(entry):
         return False
 
 
+# ---------------------------------------------------------------------------
+# إصدار معرّف المستخدم — v3.7.0: عند أول تشغيل يطلب التطبيق من السيرفر
+# معرّفاً خاصاً بالمستخدم يتكون من حرفين (كحد أدنى) + 9 أرقام
+# (مثال: AB123456789)، ويُحفظ في التطبيق ويُستخدم في طلبات الصداقة
+# والمراسلة المباشرة (يكتب الشخص معرّف الآخر ليبعت له). يحل محل نظام
+# liqa_id الرقمي القديم (8 أرقام). يُسجَّل كل معرّف صادر في Firebase
+# (دائم) وفي registered_ids.json بجانب server.py (احتياطي) لضمان
+# عدم التكرار؛ وإن تعذّر الوصول للسيرفر يولّد التطبيق معرّفاً محلياً
+# بنفس الصيغة (احتمال التكرار ضئيل: 26^2 × 10^9 تركيبة).
+# ---------------------------------------------------------------------------
+_IDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "registered_ids.json")
+_IDS_LOCK = threading.Lock()
+_ID_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"  # بلا I و O لتفادي الالتباس
+
+
+def _generate_user_id():
+    """معرّف جديد: حرفان + 9 أرقام، مثال AB123456789."""
+    letters = "".join(secrets.choice(_ID_LETTERS) for _ in range(2))
+    digits = "".join(secrets.choice("0123456789") for _ in range(9))
+    return letters + digits
+
+
+def _register_user_id():
+    """يصدر معرّفاً فريداً ويسجّله (Firebase أولاً، ثم الملف المحلي)."""
+    try:
+        with _IDS_LOCK:
+            ids = _rtdb_get("registered_ids")
+            if not isinstance(ids, dict):
+                ids = {}
+                if os.path.exists(_IDS_FILE):
+                    try:
+                        with open(_IDS_FILE, "r", encoding="utf-8") as f:
+                            ids = json.load(f)
+                    except ValueError:
+                        ids = {}
+            if not isinstance(ids, dict):
+                ids = {}
+            for _ in range(50):
+                new_id = _generate_user_id()
+                if new_id not in ids:
+                    ids[new_id] = time.time()
+                    _rtdb_put("registered_ids", ids)
+                    try:
+                        with open(_IDS_FILE, "w", encoding="utf-8") as f:
+                            json.dump(ids, f, ensure_ascii=False)
+                    except OSError:
+                        pass
+                    return new_id
+            return _generate_user_id()
+    except OSError:
+        return _generate_user_id()
+
+
 def ws_handshake(conn):
     """قراءة طلب HTTP وإتمام مصافحة WebSocket. تعيد True عند النجاح."""
     request = b""
@@ -533,6 +587,12 @@ def ws_handshake(conn):
             _http_response(conn, "200 OK" if ok else "400 Bad Request",
                            "application/json; charset=utf-8",
                            b'{"status":"ok"}' if ok else b'{"status":"bad_request"}')
+            return False
+        if method in ("GET", "POST") and path == "/register":
+            # v3.7.0: إصدار معرّف مستخدم جديد (حرفان + 9 أرقام).
+            new_id = _register_user_id()
+            data = json.dumps({"status": "ok", "id": new_id}, ensure_ascii=False).encode("utf-8")
+            _http_response(conn, "200 OK", "application/json; charset=utf-8", data)
             return False
         body = b"Liqa signaling server running. Connect with a WebSocket client on /ws\n"
         resp = (
