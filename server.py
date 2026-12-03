@@ -306,6 +306,65 @@ def _read_crash_reports():
         return []
 
 
+# ---------------------------------------------------------------------------
+# دليل المجموعات العامة — v3.6.0: التطبيق يسجّل المجموعة العامة عند إنشائها
+# (POST /groups) ويجلب قائمة المجموعات العامة من (GET /groups) لزر
+# «استكشاف المجموعات العامة» في تبويب المجموعات. يُحفظ في groups.json
+# بجانب server.py؛ تُحذف المجموعات الأقدم من 7 أيام، وبحد أقصى 100 مجموعة.
+# ---------------------------------------------------------------------------
+_GROUPS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "groups.json")
+_GROUPS_LOCK = threading.Lock()
+_GROUPS_TTL = 7 * 24 * 3600
+
+
+def _read_groups():
+    """قائمة المجموعات العامة بعد حذف المنتهية (أقدم من 7 أيام)."""
+    try:
+        with _GROUPS_LOCK:
+            if not os.path.exists(_GROUPS_FILE):
+                return []
+            with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
+                groups = json.load(f)
+            if not isinstance(groups, list):
+                return []
+            now = time.time()
+            fresh = [g for g in groups
+                     if isinstance(g, dict) and g.get("code") and g.get("name")
+                     and now - float(g.get("ts", 0)) < _GROUPS_TTL]
+            fresh = fresh[-100:]
+            with open(_GROUPS_FILE, "w", encoding="utf-8") as f:
+                json.dump(fresh, f, ensure_ascii=False)
+            return fresh
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def _register_group(entry):
+    """تسجيل/تحديث مجموعة عامة بالكود (إدخال واحد لكل كود)."""
+    try:
+        with _GROUPS_LOCK:
+            groups = []
+            if os.path.exists(_GROUPS_FILE):
+                try:
+                    with open(_GROUPS_FILE, "r", encoding="utf-8") as f:
+                        groups = json.load(f)
+                except ValueError:
+                    groups = []
+            if not isinstance(groups, list):
+                groups = []
+            now = time.time()
+            groups = [g for g in groups
+                      if isinstance(g, dict) and g.get("code") != entry["code"]
+                      and now - float(g.get("ts", 0)) < _GROUPS_TTL]
+            groups.append(entry)
+            groups = groups[-100:]
+            with open(_GROUPS_FILE, "w", encoding="utf-8") as f:
+                json.dump(groups, f, ensure_ascii=False)
+            return True
+    except OSError:
+        return False
+
+
 def ws_handshake(conn):
     """قراءة طلب HTTP وإتمام مصافحة WebSocket. تعيد True عند النجاح."""
     request = b""
@@ -358,6 +417,43 @@ def ws_handshake(conn):
         if method == "GET" and path == "/crash-reports":
             data = json.dumps(_read_crash_reports(), ensure_ascii=False).encode("utf-8")
             _http_response(conn, "200 OK", "application/json; charset=utf-8", data)
+            return False
+        if method == "GET" and path == "/groups":
+            data = json.dumps(_read_groups(), ensure_ascii=False).encode("utf-8")
+            _http_response(conn, "200 OK", "application/json; charset=utf-8", data)
+            return False
+        if method == "POST" and path == "/groups":
+            try:
+                total = int(headers.get("content-length", "0") or 0)
+            except ValueError:
+                total = 0
+            total = max(0, min(total, 10000))
+            _, _, rest = request.partition(b"\r\n\r\n")
+            body = rest
+            while len(body) < total:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            try:
+                entry = json.loads(body[:total].decode("utf-8", "replace"))
+            except ValueError:
+                entry = None
+            ok = False
+            if isinstance(entry, dict):
+                code = str(entry.get("code", "")).strip()
+                name = str(entry.get("name", "")).strip()
+                if 4 <= len(code) <= 8 and code.isdigit() and name:
+                    ok = _register_group({
+                        "code": code,
+                        "name": name[:80],
+                        "desc": str(entry.get("desc", ""))[:200],
+                        "host": str(entry.get("host", ""))[:40],
+                        "ts": time.time(),
+                    })
+            _http_response(conn, "200 OK" if ok else "400 Bad Request",
+                           "application/json; charset=utf-8",
+                           b'{"status":"ok"}' if ok else b'{"status":"bad_request"}')
             return False
         body = b"Liqa signaling server running. Connect with a WebSocket client on /ws\n"
         resp = (
