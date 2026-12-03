@@ -143,6 +143,37 @@ def send_appwrite_push(user_id, title, body, data):
         return False
 
 
+def _push_display(text, name):
+    """v3.5.2: نص الإشعار الودود لرسالة مباشرة — أزل بادئة MID
+    (معرّف الرسالة) وحوّل علامات التحكم لنص مقروء في درج الإشعارات.
+    يعيد (title, body). حمولة data تحتفظ بالنص الخام ليتعامل معه
+    التطبيق عند فتح الإشعار."""
+    t = text or ""
+    if t.startswith("MID|"):
+        parts = t.split("|", 2)
+        if len(parts) == 3:
+            t = parts[2]
+    if t.startswith("FRIEND_REQ|"):
+        return ("طلب صداقة جديد", f"{name} يريد إضافتك كصديق")
+    if t.startswith("FRIEND_ACC|"):
+        return ("قبول طلب صداقة", f"{name} قبل طلب صداقتك")
+    if t.startswith("FRIEND_DEC|"):
+        return ("طلب صداقة", f"{name} رفض طلب صداقتك")
+    if t.startswith("MEDIA|"):
+        kind = t.split("|")[1] if "|" in t else ""
+        return (f"رسالة جديدة من {name}", "🎤 رسالة صوتية" if kind == "voice" else "🖼 صورة")
+    if t.startswith("VM|"):
+        return (f"رسالة جديدة من {name}", "🎤 رسالة صوتية")
+    if t.startswith("IMG|"):
+        return (f"رسالة جديدة من {name}", "🖼 صورة")
+    if t.startswith("REPLY|"):
+        parts = t.split("|", 3)
+        return (f"رسالة جديدة من {name}", parts[3] if len(parts) == 4 else t)
+    if t.startswith(("REACT|", "EDIT|", "DEL|", "RCPT|", "TYPING|", "STATUS|", "STATUS_MSG|", "KICK|", "GROUPINFO|")):
+        return (f"رسالة جديدة من {name}", "رسالة جديدة")
+    return (f"رسالة جديدة من {name}", t)
+
+
 def send_appwrite_push_async(user_id, title, body, data):
     """يبدأ إرسال Push في خيط خلفي (بلا حجب خيط العميل).
     يعيد True إن بدأ الإرسال فعلاً (بيانات Appwrite موجودة)."""
@@ -643,8 +674,9 @@ class SignalingServer:
                         # معرّف لقاء وبيانات Appwrite) فيصله الإشعار حتى والتطبيق مقفول.
                         pushed = False
                         if target_liqa:
-                            pushed = self.push_for_liqa(target_liqa, f"رسالة جديدة من {name}",
-                                text, {
+                            _pt, _pb = _push_display(text, name)
+                            pushed = self.push_for_liqa(target_liqa, _pt,
+                                _pb, {
                                 "type": "direct_chat",
                                 "from_name": name, "from_id": client_id,
                                 "from_liqa": self.clients.get(client_id, {}).get("liqa_id", ""),
@@ -665,8 +697,9 @@ class SignalingServer:
                     else:
                         pushed = False
                         if target_liqa:
-                            pushed = self.push_for_liqa(target_liqa, f"رسالة جديدة من {name}",
-                                text, {
+                            _pt, _pb = _push_display(text, name)
+                            pushed = self.push_for_liqa(target_liqa, _pt,
+                                _pb, {
                                 "type": "direct_chat",
                                 "from_name": name, "from_id": client_id,
                                 "from_liqa": self.clients.get(client_id, {}).get("liqa_id", ""),
